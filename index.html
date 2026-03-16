@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <title>kidpech pen</title>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+  <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+  <style>
+    body { margin: 0; background: #050301; overflow: hidden; }
+    video { display: none; }
+    canvas { width: 100%; height: 100%; transform: scaleX(-1); position: absolute; z-index: 1; }
+  </style>
+</head>
+<body>
+  <video id="vid"></video>
+  <canvas id="c"></canvas>
+  <script>
+    /* ======================================================
+       kidpech Pen — Gesture-Controlled Hand-Writing Canvas
+       ====================================================== */
+
+    // ── DOM refs ──
+    var vid = document.getElementById('vid');
+    var c   = document.getElementById('c');
+    var ctx = c.getContext('2d');
+
+    // ── Drawing state ──
+    var strokes    = [];   // Array of stroke arrays
+    var curStroke  = [];
+    var isDrawing  = false;
+    var sx = null, sy = null;                // smoothed cursor
+
+    // ── Mode state machine: 'write' | 'erase' ──
+    var mode = 'write';
+
+    // ── Pinch-hold timer for mode toggle ──
+    var pinchStart    = 0;   // timestamp when pinch began
+    var isPinching    = false;
+    var PINCH_HOLD_MS = 2000;
+    var PINCH_DIST_THRESHOLD = 0.045; // normalised landmark distance
+
+    // ── Erase constants ──
+    var ERASER_HALF = 50;   // 100×100 px box → half-size = 50
+
+    // ── Color palette ──
+    var PALETTE = ['#F5D061', '#FF6B6B', '#48CFAD', '#4FC1E9', '#AC92EC'];
+    var activeColorIdx = 0;
+    var SWATCH_R   = 18;
+    var SWATCH_GAP = 14;
+    var PALETTE_MARGIN = 30;
+    var paletteY   = 30;
+
+    // ── Keyboard (retained) ──
+    var shiftHeld = false;
+    window.onkeydown = function (e) {
+      if (e.key === 'Shift') shiftHeld = true;
+      if (e.code === 'Space') strokes = [];
+    };
+    window.onkeyup = function (e) {
+      if (e.key === 'Shift') shiftHeld = false;
+    };
+
+    // ── Helpers ──
+    function dist(a, b) {
+      var dx = a.x - b.x;
+      var dy = a.y - b.y;
+      return Math.sqrt(dx * dx + dy * dy);
+    }
+
+    function lmToPx(lm, idx) {
+      return { x: lm[idx].x * c.width, y: lm[idx].y * c.height };
+    }
+
+    // ── Palette hit-test (works in mirrored canvas space) ──
+    function getPaletteSwatchPositions() {
+      var positions = [];
+      for (var i = 0; i < PALETTE.length; i++) {
+        var x = c.width - PALETTE_MARGIN - (PALETTE.length - 1 - i) * (SWATCH_R * 2 + SWATCH_GAP) - SWATCH_R;
+        positions.push({ x: x, y: paletteY, r: SWATCH_R });
+      }
+      return positions;
+    }
+
+    // ── Erase logic: remove stroke points inside 100×100 box ──
+    function eraseAt(cx, cy) {
+      var half = ERASER_HALF;
+      for (var i = strokes.length - 1; i >= 0; i--) {
+        var s = strokes[i];
+        for (var j = s.length - 1; j >= 0; j--) {
+          if (Math.abs(s[j].x - cx) < half && Math.abs(s[j].y - cy) < half) {
+            s.splice(j, 1);
+          }
+        }
+        if (s.length === 0) strokes.splice(i, 1);
+      }
+    }
+
+    // ── Draw the mode indicator (top-left) ──
+    function renderModeIndicator() {
+      ctx.save();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur  = 0;
+
+      var x = 28, y = 34, r = 10;
+      // Background pill
+      ctx.fillStyle = 'rgba(0,0,0,0.55)';
+      ctx.beginPath();
+      ctx.roundRect(x - 18, y - 20, 150, 40, 12);
+      ctx.fill();
+
+      // Dot colour
+      ctx.fillStyle = mode === 'write' ? '#48CFAD' : '#FF6B6B';
+      ctx.beginPath();
+      ctx.arc(x, y, r, 0, Math.PI * 2);
+      ctx.fill();
+
+      // Icon inside dot
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = 'bold 13px sans-serif';
+      ctx.textBaseline = 'middle';
+      ctx.textAlign = 'center';
+      ctx.fillText(mode === 'write' ? '✎' : '✕', x, y + 1);
+
+      // Label
+      ctx.fillStyle = '#FFFFFF';
+      ctx.font = '600 15px sans-serif';
+      ctx.textAlign = 'left';
+      ctx.fillText(mode === 'write' ? 'WRITE' : 'ERASE', x + 18, y + 1);
+      ctx.restore();
+    }
+
+    // ── Draw pinch-hold progress ring ──
+    function renderPinchProgress(px, py, progress) {
+      if (progress <= 0) return;
+      ctx.save();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur  = 0;
+      ctx.strokeStyle = mode === 'write' ? '#FF6B6B' : '#48CFAD';
+      ctx.lineWidth   = 3;
+      ctx.beginPath();
+      ctx.arc(px, py, 22, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * progress);
+      ctx.stroke();
+      ctx.restore();
+    }
+
+    // ── Draw the colour palette (top-right, mirrored-aware) ──
+    function renderPalette() {
+      ctx.save();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur  = 0;
+      var swatches = getPaletteSwatchPositions();
+      for (var i = 0; i < swatches.length; i++) {
+        var sw = swatches[i];
+        // Outer ring for active
+        if (i === activeColorIdx) {
+          ctx.strokeStyle = '#FFFFFF';
+          ctx.lineWidth   = 3;
+          ctx.beginPath();
+          ctx.arc(sw.x, sw.y, sw.r + 5, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.fillStyle = PALETTE[i];
+        ctx.beginPath();
+        ctx.arc(sw.x, sw.y, sw.r, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.restore();
+    }
+
+    // ── Draw the eraser cursor box ──
+    function renderEraserCursor(ex, ey) {
+      ctx.save();
+      ctx.shadowColor = 'transparent';
+      ctx.shadowBlur  = 0;
+      ctx.strokeStyle = 'rgba(255,107,107,0.7)';
+      ctx.lineWidth   = 2;
+      ctx.setLineDash([6, 4]);
+      ctx.strokeRect(ex - ERASER_HALF, ey - ERASER_HALF, ERASER_HALF * 2, ERASER_HALF * 2);
+      ctx.setLineDash([]);
+      ctx.restore();
+    }
+
+    // ============================================================
+    //  MAIN RENDER LOOP — called by MediaPipe on every frame
+    // ============================================================
+    function run(res) {
+      c.width  = window.innerWidth;
+      c.height = window.innerHeight;
+
+      // Camera feed + dark overlay
+      ctx.drawImage(res.image, 0, 0, c.width, c.height);
+      ctx.fillStyle = 'rgba(10, 6, 2, 0.85)';
+      ctx.fillRect(0, 0, c.width, c.height);
+
+      // ── Draw all existing strokes ──
+      for (var i = 0; i < strokes.length; i++) {
+        var s = strokes[i];
+        if (s.length === 0) continue;
+        ctx.shadowColor  = s[0].color;
+        ctx.shadowBlur   = 15;
+        ctx.strokeStyle  = s[0].color;
+        ctx.lineWidth    = 6;
+        ctx.lineCap      = 'round';
+        ctx.lineJoin     = 'round';
+        ctx.beginPath();
+        ctx.moveTo(s[0].x, s[0].y);
+        for (var j = 1; j < s.length; j++) {
+          ctx.lineTo(s[j].x, s[j].y);
+        }
+        ctx.stroke();
+      }
+
+      // ── Hand landmarks processing ──
+      if (res.multiHandLandmarks && res.multiHandLandmarks.length > 0) {
+        var lm = res.multiHandLandmarks[0];
+
+        // Draw hand skeleton
+        drawConnectors(ctx, lm, HAND_CONNECTIONS, { color: 'rgba(245,208,97,0.3)', lineWidth: 2 });
+        drawLandmarks(ctx, lm, { color: '#FFFFFF', lineWidth: 1, radius: 2 });
+
+        // Key landmark pixel positions
+        var tip8  = lmToPx(lm, 8);   // index tip
+        var tip4  = lmToPx(lm, 4);   // thumb tip
+        var tip12 = lmToPx(lm, 12);  // middle tip
+
+        // Smoothed cursor (index finger)
+        var rx = tip8.x, ry = tip8.y;
+        if (sx === null) { sx = rx; sy = ry; }
+        else { sx += (rx - sx) * 0.45; sy += (ry - sy) * 0.45; }
+
+        // ── 1. Pinch-Hold Mode Toggle (Thumb4 ↔ Index8) ──
+        var pinchDist = dist(lm[4], lm[8]); // normalised
+        if (pinchDist < PINCH_DIST_THRESHOLD) {
+          if (!isPinching) {
+            isPinching = true;
+            pinchStart = performance.now();
+          }
+          var elapsed = performance.now() - pinchStart;
+          var progress = Math.min(elapsed / PINCH_HOLD_MS, 1.0);
+          renderPinchProgress(sx, sy, progress);
+
+          if (elapsed >= PINCH_HOLD_MS) {
+            mode = (mode === 'write') ? 'erase' : 'write';
+            isPinching = false;
+            pinchStart = 0;
+            isDrawing  = false;
+          }
+        } else {
+          isPinching = false;
+          pinchStart = 0;
+        }
+
+        // ── 2. Color palette pinch-select ──
+        if (!isPinching) {
+          var swatches = getPaletteSwatchPositions();
+          var quickPinch = pinchDist < PINCH_DIST_THRESHOLD;
+          // Use a slightly larger threshold for quick palette select
+          var palettePinch = pinchDist < 0.06;
+          if (palettePinch) {
+            for (var pi = 0; pi < swatches.length; pi++) {
+              var sw = swatches[pi];
+              if (Math.abs(sx - sw.x) < sw.r + 10 && Math.abs(sy - sw.y) < sw.r + 10) {
+                activeColorIdx = pi;
+                break;
+              }
+            }
+          }
+        }
+
+        // ── 3. Mode-specific logic ──
+        if (mode === 'write') {
+          // Draw cursor
+          ctx.beginPath();
+          ctx.arc(sx, sy, 6, 0, Math.PI * 2);
+          ctx.fillStyle = shiftHeld ? '#FFFFFF' : 'rgba(245,208,97,0.4)';
+          ctx.fill();
+
+          if (shiftHeld && !isPinching) {
+            if (!isDrawing) {
+              isDrawing  = true;
+              curStroke  = [];
+              strokes.push(curStroke);
+            }
+            curStroke.push({ x: sx, y: sy, color: PALETTE[activeColorIdx] });
+          } else {
+            isDrawing = false;
+          }
+
+        } else {
+          // ERASE mode — eraser = index8 + middle12 close together
+          var eraserDist = dist(lm[8], lm[12]); // normalised
+          var midX = (tip8.x + tip12.x) / 2;
+          var midY = (tip8.y + tip12.y) / 2;
+
+          // Smooth eraser position
+          if (sx === null) { sx = midX; sy = midY; }
+          else { sx += (midX - sx) * 0.45; sy += (midY - sy) * 0.45; }
+
+          renderEraserCursor(sx, sy);
+
+          if (eraserDist < 0.06) {
+            eraseAt(sx, sy);
+          }
+        }
+
+      } else {
+        isDrawing = false;
+        sx = null;
+        sy = null;
+      }
+
+      // ── HUD overlays ──
+      renderModeIndicator();
+      renderPalette();
+    }
+
+    // ── MediaPipe Hands setup ──
+    var h = new Hands({
+      locateFile: function (file) {
+        return 'https://cdn.jsdelivr.net/npm/@mediapipe/hands/' + file;
+      }
+    });
+
+    h.setOptions({
+      maxNumHands: 1,
+      modelComplexity: 1,
+      minDetectionConfidence: 0.5,
+      minTrackingConfidence: 0.5
+    });
+
+    h.onResults(run);
+
+    var cam = new Camera(vid, {
+      onFrame: async function () { await h.send({ image: vid }); },
+      width: 1280,
+      height: 720
+    });
+
+    cam.start();
+  </script>
+</body>
+</html>
